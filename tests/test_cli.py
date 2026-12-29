@@ -38,3 +38,20 @@ class TestClearTelemetry(unittest.TestCase):
         self.assertEqual(main(["/nonexistent-cleartelemetry-path"]), 2)
 if __name__ == "__main__":
     unittest.main()
+
+class TestScanSafety(unittest.TestCase):
+    def test_symlink_outside_folder_not_scanned(self):
+        import os
+        tmp = Path(tempfile.mkdtemp()); outside = Path(tempfile.mkdtemp())
+        (outside / "secret.json").write_text('{"telemetry": true, "api_key": "x"}')
+        try:
+            os.symlink(outside / "secret.json", tmp / "link.json")
+            os.symlink(outside, tmp / "linkdir")
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        r = scan(tmp)
+        self.assertEqual(r["files_scanned"], 0)
+        self.assertFalse(r["secret_like_fields_present"])
+    def test_file_path_rejected(self):
+        tmp = Path(tempfile.mkdtemp()); f = tmp / "a.json"; f.write_text("{}")
+        self.assertEqual(main([str(f)]), 2)
