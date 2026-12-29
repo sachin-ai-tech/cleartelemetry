@@ -6,11 +6,13 @@ Privacy rules (by design):
 - Reports contain categories and counts only. File contents, secrets,
   tokens, usernames and absolute paths are never printed.
 """
-import argparse, json, os, re, sys
+import argparse, json, os, re, stat, sys
 from collections import Counter
 from pathlib import Path
 
 MAX_FILE = 2_000_000
+MAX_FILES = 20_000
+MAX_TOTAL_BYTES = 200_000_000
 TEXT_EXT = {".json",".log",".txt",".toml",".yaml",".yml",".ini",".cfg",".conf",".xml",".plist",".md",".js",".ts",".py",".env",".properties"}
 CATEGORIES = {
  "analytics_telemetry": (r"analytics|telemetry|mixpanel|segment\.io|amplitude|posthog|fullstory|hotjar|sentry|datadog|newrelic|bugsnag|rollbar|statsd|event[_-]?track", 12, "Analytics / telemetry signals"),
@@ -26,11 +28,24 @@ OPT_OUT = re.compile(r"(telemetry|analytics|crash[_-]?report)[^\n]{0,40}(off|fal
 SECRET_HINT = re.compile(r"(api[_-]?key|access[_-]?token|password|secret)[\"']?\s*[:=]", re.I)
 
 def scan(root: Path):
+    if not root.is_dir():
+        raise ValueError("scan path must be a folder")
     counts, files_scanned, opaque_files, log_files, opt_outs, secret_hints = Counter(), 0, 0, 0, 0, 0
-    for dirpath, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in {".git","node_modules","__pycache__"}]
+    files_seen, total_bytes, truncated = 0, 0, False
+    for dirpath, dirs, files in os.walk(root, followlinks=False):
+        # Never follow symlinks: a crafted folder must not make the scan
+        # read files outside the folder the user pointed at.
+        dirs[:] = [d for d in dirs
+                   if d not in {".git","node_modules","__pycache__"}
+                   and not os.path.islink(os.path.join(dirpath, d))]
         for name in files:
+            if files_seen >= MAX_FILES or total_bytes >= MAX_TOTAL_BYTES:
+                truncated = True
+                break
+            files_seen += 1
             p = Path(dirpath) / name
+            if p.is_symlink():
+                continue
             low = name.lower()
             if low.endswith((".bin",".dat",".enc",".pak")) and any(k in low for k in ("telemetry","finch","device","check","module")):
                 opaque_files += 1
@@ -39,8 +54,14 @@ def scan(root: Path):
             if p.suffix.lower() not in TEXT_EXT:
                 continue
             try:
-                if p.stat().st_size > MAX_FILE: continue
-                text = p.read_text(errors="ignore")
+                if not stat.S_ISREG(p.lstat().st_mode): continue
+                # Bounded read: a file that grows after the size check (or a
+                # special file) cannot exhaust memory.
+                with p.open("rb") as fh:
+                    raw = fh.read(MAX_FILE + 1)
+                if len(raw) > MAX_FILE: continue
+                total_bytes += len(raw)
+                text = raw.decode(errors="ignore")
             except OSError:
                 continue
             files_scanned += 1
@@ -65,6 +86,7 @@ def scan(root: Path):
     return {"trust_score":score,"grade":grade,"files_scanned":files_scanned,"log_files":log_files,
             "opt_out_signals":opt_outs,"secret_like_fields_present":secret_hints>0,
             "findings":sorted(findings,key=lambda f:-f["points_deducted"]),
+            "scan_truncated":truncated,
             "privacy":"Local scan only. No data left this machine. Report shows categories and counts only - no file contents, secrets, or paths."}
 
 def render(r):
@@ -78,6 +100,8 @@ def render(r):
     lines.append("Opt-out / telemetry-off setting found." if r["opt_out_signals"] else "No clear telemetry opt-out setting found in scanned files.")
     if r["secret_like_fields_present"]:
         lines.append("Secret-like fields exist in scanned config (values never shown). Keep those files private.")
+    if r.get("scan_truncated"):
+        lines.append("Note: scan stopped at the safety limit, so this report may be incomplete.")
     lines += ["", r["privacy"],
               "Honest limit: this reads local files only. It cannot see live network traffic or server-side collection."]
     return "\n".join(lines)
@@ -96,8 +120,8 @@ def main(argv=None):
     if not a.path:
         ap.print_help(); return 2
     root=Path(a.path).expanduser()
-    if not root.exists():
-        print("Path not found. Point ClearTelemetry at an app config/log folder.",file=sys.stderr); return 2
+    if not root.is_dir():
+        print("Path not found or not a folder. Point ClearTelemetry at an app config/log folder.",file=sys.stderr); return 2
     r=scan(root)
     print(json.dumps(r,indent=2) if a.json else render(r))
     return 0
